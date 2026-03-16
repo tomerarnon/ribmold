@@ -1,0 +1,25 @@
+[project]
+name = "ribmold"
+version = "0.1.0"
+description = "STL-to-DXF radial rib mold generator for glass blowing"
+requires-python = ">=3.10"
+dependencies = [
+    "trimesh",
+    "shapely>=2.0",
+    "ezdxf",
+    "numpy",
+    "scipy",
+    "networkx>=3.4.2",
+    "matplotlib>=3.10.8",
+    "mapbox-earcut>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["matplotlib"]
+
+[project.scripts]
+ribmold = "ribmold.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
