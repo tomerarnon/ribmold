@@ -36,6 +36,122 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _pack_polygons(pieces, gap=3.0, rotations=(0, 90, 180, 270)):
+    """Pack polygons tightly using bottom-left placement with polygon collision.
+
+    For each piece, tries candidate positions derived from the edges of
+    already-placed pieces plus a coarse grid, at each of the given rotation
+    angles.  Picks the position/rotation that minimises the enclosing
+    rectangle.  Uses actual Shapely polygon intersection instead of bounding
+    boxes, so pieces nest into each other's concave regions.
+    """
+    from shapely.affinity import translate as sh_translate, rotate as sh_rotate
+
+    # Normalise each piece so its bounding box starts at (0, 0)
+    items = []
+    for poly, label in pieces:
+        b = poly.bounds
+        items.append((sh_translate(poly, -b[0], -b[1]), label))
+
+    # Place largest (by bbox area) first — they're hardest to fit later
+    items.sort(key=lambda x: -(x[0].bounds[2] * x[0].bounds[3]))
+
+    placed = []           # (polygon, label)
+    placed_buffered = []  # collision geometry (each piece buffered by half_gap)
+    half_gap = gap / 2.0
+
+    for poly, label in items:
+        # --- Build rotated variants of this piece ---
+        variants = []
+        for angle in rotations:
+            if angle == 0:
+                rotated = poly
+            else:
+                rotated = sh_rotate(poly, angle, origin='centroid')
+            # Re-normalise to (0, 0) after rotation
+            b = rotated.bounds
+            rotated = sh_translate(rotated, -b[0], -b[1])
+            variants.append(rotated)
+
+        # --- Build candidate bottom-left positions ---
+        cands = {(0.0, 0.0)}
+
+        for pp, _ in placed:
+            pb = pp.bounds
+            # Right of / above each placed piece
+            cands.add((pb[2] + gap, 0.0))
+            cands.add((pb[2] + gap, pb[1]))
+            cands.add((0.0, pb[3] + gap))
+            cands.add((pb[0], pb[3] + gap))
+
+        # Cross-product: right of piece i, above piece j
+        pbounds = [pp.bounds for pp, _ in placed]
+        for bi in pbounds:
+            for bj in pbounds:
+                cands.add((bi[2] + gap, bj[3] + gap))
+
+        # Coarse grid within current envelope to catch concave nesting
+        if placed:
+            max_pw = max(v.bounds[2] for v in variants)
+            max_ph = max(v.bounds[3] for v in variants)
+            env_x = max(b[2] for b in pbounds) + gap + max_pw
+            env_y = max(b[3] for b in pbounds) + gap + max_ph
+            step = max(max_pw, max_ph) * 0.4
+            gx = 0.0
+            while gx < env_x:
+                gy = 0.0
+                while gy < env_y:
+                    cands.add((round(gx, 1), round(gy, 1)))
+                    gy += step
+                gx += step
+
+        # --- Evaluate candidates x variants ---
+        best_pos = None
+        best_variant = None
+        best_score = (float('inf'), float('inf'))
+
+        for variant in variants:
+            pw, ph = variant.bounds[2], variant.bounds[3]
+
+            for cx, cy in cands:
+                if cx < -0.01 or cy < -0.01:
+                    continue
+
+                cand_poly = sh_translate(variant, cx, cy)
+                cand_buf = cand_poly.buffer(half_gap)
+
+                collision = False
+                for pbuf in placed_buffered:
+                    if cand_buf.intersects(pbuf):
+                        collision = True
+                        break
+
+                if not collision:
+                    # Score: max dimension (favours squarish layouts),
+                    # tiebreak by area
+                    all_right = max((pp.bounds[2] for pp, _ in placed), default=0)
+                    all_top = max((pp.bounds[3] for pp, _ in placed), default=0)
+                    enc_w = max(all_right, cx + pw)
+                    enc_h = max(all_top, cy + ph)
+                    score = (max(enc_w, enc_h), enc_w * enc_h)
+                    if score < best_score:
+                        best_score = score
+                        best_pos = (cx, cy)
+                        best_variant = variant
+
+        if best_pos is None:
+            # Fallback: far right
+            max_x = max((pp.bounds[2] for pp, _ in placed), default=0) + gap
+            best_pos = (max_x, 0.0)
+            best_variant = variants[0]
+
+        final = sh_translate(best_variant, best_pos[0], best_pos[1])
+        placed.append((final, label))
+        placed_buffered.append(final.buffer(half_gap))
+
+    return placed
+
+
 def main(argv=None):
     args = parse_args(argv)
     stl_path = Path(args.input)
@@ -95,8 +211,6 @@ def main(argv=None):
     split_angle_deg = 360.0 / n_ribs / 2  # midway between rib 0 and rib 1
 
     if args.hinge:
-        from shapely.affinity import translate
-
         base_a, base_b = make_plate_halves(base, split_angle_deg, base_outer_radius)
         polygon_to_dxf(base_a, out_dir / "base_plate_A.dxf", label="Base Plate A (hinge)")
         polygon_to_dxf(base_b, out_dir / "base_plate_B.dxf", label="Base Plate B (latch)")
@@ -149,39 +263,15 @@ def main(argv=None):
 
     # Combined layout DXF with all pieces arranged for laser cutting
     if args.hinge:
-        padding = 10.0
-        laid_out = []
-
-        # Tile ribs in columns, then place plate/ring pieces in a row below
-        rib_bounds = rib_poly.bounds
-        rib_w = rib_bounds[2] - rib_bounds[0]
-        rib_h = rib_bounds[3] - rib_bounds[1]
-        ribs_per_col = 2
-        cursor_x = 0.0
-        for i in range(n_ribs):
-            col = i // ribs_per_col
-            row = i % ribs_per_col
-            x = col * (rib_w + padding)
-            y = row * (rib_h + padding)
-            shifted = translate(rib_poly,
-                                xoff=x - rib_bounds[0],
-                                yoff=y - rib_bounds[1])
-            laid_out.append((shifted, f"Rib {i+1}"))
-        # Track where ribs end
-        n_cols = (n_ribs + ribs_per_col - 1) // ribs_per_col
-        cursor_x = n_cols * (rib_w + padding)
-
-        # Place plate/ring pieces in a row after the ribs
-        plate_pieces = [p for p in hinge_pieces if not p[1].startswith("Rib")]
-        for poly, label in plate_pieces:
-            bx0, by0, bx1, by1 = poly.bounds
-            shifted = translate(poly, xoff=cursor_x - bx0, yoff=-by0)
-            laid_out.append((shifted, label))
-            cursor_x += (bx1 - bx0) + padding
-
+        laid_out = _pack_polygons(hinge_pieces, gap=3.0)
         layout_path = out_dir / "all_pieces.dxf"
         multi_polygon_to_dxf(laid_out, layout_path)
-        print(f"  Wrote {layout_path} (all pieces laid out)")
+        # Report layout size
+        from shapely.ops import unary_union
+        all_bounds = unary_union([p for p, _ in laid_out]).bounds
+        w = all_bounds[2] - all_bounds[0]
+        h = all_bounds[3] - all_bounds[1]
+        print(f"  Wrote {layout_path} ({w:.0f} x {h:.0f} mm)")
 
     print(f"\nDone! {n_ribs} radius rib(s) + base plate written to {out_dir}/")
 
