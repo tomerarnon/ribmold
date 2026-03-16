@@ -8,8 +8,8 @@ import numpy as np
 
 from .slicer import load_stl, slice_radial
 from .rib_profile import path3d_to_2d_polygon, build_radius_rib
-from .base_plate import make_base_plate, make_top_ring
-from .dxf_export import polygon_to_dxf
+from .base_plate import make_base_plate, make_top_ring, make_plate_halves, make_base_shim
+from .dxf_export import polygon_to_dxf, multi_polygon_to_dxf
 from .geometry_utils import compute_central_radius
 
 
@@ -31,6 +31,8 @@ def parse_args(argv=None):
                         help="Show 3D assembled preview. Optionally pass a file path to save as PNG instead.")
     parser.add_argument("--export-3d", type=str, default=None,
                         help="Export assembled mold as a 3D STL file (e.g. --export-3d mold.stl)")
+    parser.add_argument("--hinge", action="store_true",
+                        help="Split base plate and top ring into two halves with hinge/latch holes")
     return parser.parse_args(argv)
 
 
@@ -83,14 +85,37 @@ def main(argv=None):
 
     # Base plate
     print("Generating base plate...")
+    base_outer_radius = max_radial_extent + args.ring_width
     base = make_base_plate(
         n_ribs=n_ribs,
-        outer_radius=max_radial_extent + args.ring_width,
+        outer_radius=base_outer_radius,
         thickness=args.t,
     )
-    base_path = out_dir / "base_plate.dxf"
-    polygon_to_dxf(base, base_path, label="Base Plate")
-    print(f"  Wrote {base_path}")
+
+    split_angle_deg = 360.0 / n_ribs / 2  # midway between rib 0 and rib 1
+
+    if args.hinge:
+        from shapely.affinity import translate
+
+        base_a, base_b = make_plate_halves(base, split_angle_deg, base_outer_radius)
+        polygon_to_dxf(base_a, out_dir / "base_plate_A.dxf", label="Base Plate A (hinge)")
+        polygon_to_dxf(base_b, out_dir / "base_plate_B.dxf", label="Base Plate B (latch)")
+        # Shim: half B semicircle with cutouts for half A's ear footprints
+        shim = make_base_shim(base, split_angle_deg, base_outer_radius)
+        polygon_to_dxf(shim, out_dir / "base_plate_B_shim.dxf", label="Base Plate B Shim")
+        print(f"  Wrote base_plate_A.dxf, base_plate_B.dxf, base_plate_B_shim.dxf")
+
+        # Collect all hinge pieces for combined layout DXF
+        hinge_pieces = [(rib_poly, f"Rib {i+1}") for i in range(n_ribs)]
+        hinge_pieces.extend([
+            (base_a, "Base Plate A"),
+            (base_b, "Base Plate B"),
+            (shim, "Base B Shim"),
+        ])
+    else:
+        base_path = out_dir / "base_plate.dxf"
+        polygon_to_dxf(base, base_path, label="Base Plate")
+        print(f"  Wrote {base_path}")
 
     # Top ring
     if args.top_ring:
@@ -99,6 +124,7 @@ def main(argv=None):
         ring_inner = max_radial_extent - ring_overlap
         ring_total_width = 2 * args.ring_width
         ring_slot_depth = ring_overlap * (1 - 0.2)
+        ring_outer_radius = ring_inner + ring_total_width
         ring = make_top_ring(
             n_ribs=n_ribs,
             inner_radius=ring_inner,
@@ -106,9 +132,56 @@ def main(argv=None):
             thickness=args.t,
             slot_depth=ring_slot_depth,
         )
-        ring_path = out_dir / "top_ring.dxf"
-        polygon_to_dxf(ring, ring_path, label="Top Ring")
-        print(f"  Wrote {ring_path}")
+
+        if args.hinge:
+            ring_a, ring_b = make_plate_halves(ring, split_angle_deg, ring_outer_radius)
+            polygon_to_dxf(ring_a, out_dir / "top_ring_A.dxf", label="Top Ring A (hinge)")
+            polygon_to_dxf(ring_b, out_dir / "top_ring_B.dxf", label="Top Ring B (latch)")
+            print(f"  Wrote top_ring_A.dxf, top_ring_B.dxf")
+            hinge_pieces.extend([
+                (ring_a, "Top Ring A"),
+                (ring_b, "Top Ring B"),
+            ])
+        else:
+            ring_path = out_dir / "top_ring.dxf"
+            polygon_to_dxf(ring, ring_path, label="Top Ring")
+            print(f"  Wrote {ring_path}")
+
+    # Combined layout DXF with all pieces arranged for laser cutting
+    if args.hinge:
+        padding = 10.0
+        laid_out = []
+
+        # Tile ribs in columns, then place plate/ring pieces in a row below
+        rib_bounds = rib_poly.bounds
+        rib_w = rib_bounds[2] - rib_bounds[0]
+        rib_h = rib_bounds[3] - rib_bounds[1]
+        ribs_per_col = 2
+        cursor_x = 0.0
+        for i in range(n_ribs):
+            col = i // ribs_per_col
+            row = i % ribs_per_col
+            x = col * (rib_w + padding)
+            y = row * (rib_h + padding)
+            shifted = translate(rib_poly,
+                                xoff=x - rib_bounds[0],
+                                yoff=y - rib_bounds[1])
+            laid_out.append((shifted, f"Rib {i+1}"))
+        # Track where ribs end
+        n_cols = (n_ribs + ribs_per_col - 1) // ribs_per_col
+        cursor_x = n_cols * (rib_w + padding)
+
+        # Place plate/ring pieces in a row after the ribs
+        plate_pieces = [p for p in hinge_pieces if not p[1].startswith("Rib")]
+        for poly, label in plate_pieces:
+            bx0, by0, bx1, by1 = poly.bounds
+            shifted = translate(poly, xoff=cursor_x - bx0, yoff=-by0)
+            laid_out.append((shifted, label))
+            cursor_x += (bx1 - bx0) + padding
+
+        layout_path = out_dir / "all_pieces.dxf"
+        multi_polygon_to_dxf(laid_out, layout_path)
+        print(f"  Wrote {layout_path} (all pieces laid out)")
 
     print(f"\nDone! {n_ribs} radius rib(s) + base plate written to {out_dir}/")
 
@@ -118,6 +191,7 @@ def main(argv=None):
         export_assembled_stl(
             out_dir, n_ribs=n_ribs, thickness=args.t, stl_path=args.export_3d,
             tab_depth=args.tab_depth, top_margin=effective_top_margin,
+            hinge=args.hinge,
         )
 
     # Preview
@@ -127,6 +201,7 @@ def main(argv=None):
         preview_assembled(
             out_dir, n_ribs=n_ribs, thickness=args.t, save_path=save_path,
             tab_depth=args.tab_depth, top_margin=effective_top_margin,
+            hinge=args.hinge,
         )
 
 

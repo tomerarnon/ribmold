@@ -54,6 +54,7 @@ def export_assembled_stl(
     stl_path: str | Path,
     tab_depth: float = 15.0,
     top_margin: float = 2.0,
+    hinge: bool = False,
 ) -> None:
     """Build and export the assembled mold as a single STL file."""
     output_dir = Path(output_dir)
@@ -77,23 +78,55 @@ def export_assembled_stl(
                 rib_faces += len(mesh.faces)
             print(f"  Rib {i}: {rib_faces} faces ({len(rib_polys)} piece(s))")
 
-    # Base plate
-    base_path = output_dir / "base_plate.dxf"
-    if base_path.exists():
-        polys = load_polygons_from_dxf(base_path)
-        meshes = _extrude_polygons(polys, z_base, thickness)
-        all_meshes.extend(meshes)
-        total_faces = sum(len(m.faces) for m in meshes)
-        print(f"  Base plate: {total_faces} faces ({len(meshes)} piece(s))")
+    # Base plate — in hinge mode, half B sits one thickness below half A
+    # so the ears stack without collision.  A shim on top of half B brings
+    # the surface flush with half A.
+    if hinge:
+        z_offsets = {"_A": z_base, "_B": z_base - thickness}
+        for suffix, z in z_offsets.items():
+            bp = output_dir / f"base_plate{suffix}.dxf"
+            if bp.exists():
+                polys = load_polygons_from_dxf(bp)
+                meshes = _extrude_polygons(polys, z, thickness)
+                all_meshes.extend(meshes)
+                total_faces = sum(len(m.faces) for m in meshes)
+                print(f"  Base plate{suffix}: {total_faces} faces at z={z:.1f} ({len(meshes)} piece(s))")
+        # Shim sits on top of half B at the same level as half A
+        shim_path = output_dir / "base_plate_B_shim.dxf"
+        if shim_path.exists():
+            polys = load_polygons_from_dxf(shim_path)
+            meshes = _extrude_polygons(polys, z_base, thickness)
+            all_meshes.extend(meshes)
+            total_faces = sum(len(m.faces) for m in meshes)
+            print(f"  Base plate shim: {total_faces} faces at z={z_base:.1f} ({len(meshes)} piece(s))")
+    else:
+        base_path = output_dir / "base_plate.dxf"
+        if base_path.exists():
+            polys = load_polygons_from_dxf(base_path)
+            meshes = _extrude_polygons(polys, z_base, thickness)
+            all_meshes.extend(meshes)
+            total_faces = sum(len(m.faces) for m in meshes)
+            print(f"  Base plate: {total_faces} faces ({len(meshes)} piece(s))")
 
-    # Top ring
-    ring_path = output_dir / "top_ring.dxf"
-    if ring_path.exists():
-        polys = load_polygons_from_dxf(ring_path)
-        meshes = _extrude_polygons(polys, z_top, thickness)
-        all_meshes.extend(meshes)
-        total_faces = sum(len(m.faces) for m in meshes)
-        print(f"  Top ring: {total_faces} faces ({len(meshes)} piece(s))")
+    # Top ring — in hinge mode, half B sits one thickness above half A
+    if hinge:
+        z_offsets = {"_A": z_top, "_B": z_top + thickness}
+        for suffix, z in z_offsets.items():
+            rp = output_dir / f"top_ring{suffix}.dxf"
+            if rp.exists():
+                polys = load_polygons_from_dxf(rp)
+                meshes = _extrude_polygons(polys, z, thickness)
+                all_meshes.extend(meshes)
+                total_faces = sum(len(m.faces) for m in meshes)
+                print(f"  Top ring{suffix}: {total_faces} faces at z={z:.1f} ({len(meshes)} piece(s))")
+    else:
+        ring_path = output_dir / "top_ring.dxf"
+        if ring_path.exists():
+            polys = load_polygons_from_dxf(ring_path)
+            meshes = _extrude_polygons(polys, z_top, thickness)
+            all_meshes.extend(meshes)
+            total_faces = sum(len(m.faces) for m in meshes)
+            print(f"  Top ring: {total_faces} faces ({len(meshes)} piece(s))")
 
     if not all_meshes:
         print("Error: no meshes to export")

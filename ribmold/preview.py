@@ -90,6 +90,7 @@ def preview_assembled(
     save_path: str | Path | None = None,
     tab_depth: float = 15.0,
     top_margin: float = 2.0,
+    hinge: bool = False,
 ) -> None:
     """Build and display a 3D preview of the assembled mold from DXF files.
 
@@ -103,6 +104,8 @@ def preview_assembled(
         Plywood thickness in mm.
     save_path : path, optional
         If given, save the figure to this path instead of showing interactively.
+    hinge : bool
+        If True, load _A/_B split files with two-tone coloring.
     """
     output_dir = Path(output_dir)
     all_faces = []
@@ -120,29 +123,57 @@ def preview_assembled(
                 all_faces.extend(faces)
                 all_colors.extend(["#d4a574"] * len(faces))  # plywood tan
 
-    # --- Load and position base plate ---
-    base_path = output_dir / "base_plate.dxf"
-    if base_path.exists():
-        polylines = load_polylines_from_dxf(base_path)
-        z_base = 0.0
-        if rib_polylines:
-            z_base = min(p[:, 1].min() for p in rib_polylines)
+    z_base = 0.0
+    z_top = 0.0
+    if rib_polylines:
+        z_base = min(p[:, 1].min() for p in rib_polylines)
+        z_top = max(p[:, 1].max() for p in rib_polylines) - top_margin
 
-        faces = plate_2d_to_3d_faces(polylines, z_height=z_base, thickness=thickness)
-        all_faces.extend(faces)
-        all_colors.extend(["#8B6914"] * len(faces))  # darker wood for base
+    # --- Load and position base plate ---
+    # In hinge mode, half B sits one thickness below half A so ears stack
+    if hinge:
+        _HALF_COLORS = {"_A": "#8B6914", "_B": "#6B8E23"}  # dark wood / olive
+        base_z = {"_A": z_base, "_B": z_base - thickness}
+        for suffix, color in _HALF_COLORS.items():
+            bp = output_dir / f"base_plate{suffix}.dxf"
+            if bp.exists():
+                polylines = load_polylines_from_dxf(bp)
+                faces = plate_2d_to_3d_faces(polylines, z_height=base_z[suffix], thickness=thickness)
+                all_faces.extend(faces)
+                all_colors.extend([color] * len(faces))
+        # Shim on top of half B, flush with half A
+        shim_path = output_dir / "base_plate_B_shim.dxf"
+        if shim_path.exists():
+            polylines = load_polylines_from_dxf(shim_path)
+            faces = plate_2d_to_3d_faces(polylines, z_height=z_base, thickness=thickness)
+            all_faces.extend(faces)
+            all_colors.extend(["#9ACD32"] * len(faces))  # yellow-green to distinguish
+    else:
+        base_path = output_dir / "base_plate.dxf"
+        if base_path.exists():
+            polylines = load_polylines_from_dxf(base_path)
+            faces = plate_2d_to_3d_faces(polylines, z_height=z_base, thickness=thickness)
+            all_faces.extend(faces)
+            all_colors.extend(["#8B6914"] * len(faces))
 
     # --- Load and position top ring ---
-    ring_path = output_dir / "top_ring.dxf"
-    if ring_path.exists():
-        polylines = load_polylines_from_dxf(ring_path)
-        z_top = 0.0
-        if rib_polylines:
-            z_top = max(p[:, 1].max() for p in rib_polylines) - top_margin
-
-        faces = plate_2d_to_3d_faces(polylines, z_height=z_top, thickness=thickness)
-        all_faces.extend(faces)
-        all_colors.extend(["#8B6914"] * len(faces))
+    # In hinge mode, half B sits one thickness above half A
+    if hinge:
+        ring_z = {"_A": z_top, "_B": z_top + thickness}
+        for suffix, color in _HALF_COLORS.items():
+            rp = output_dir / f"top_ring{suffix}.dxf"
+            if rp.exists():
+                polylines = load_polylines_from_dxf(rp)
+                faces = plate_2d_to_3d_faces(polylines, z_height=ring_z[suffix], thickness=thickness)
+                all_faces.extend(faces)
+                all_colors.extend([color] * len(faces))
+    else:
+        ring_path = output_dir / "top_ring.dxf"
+        if ring_path.exists():
+            polylines = load_polylines_from_dxf(ring_path)
+            faces = plate_2d_to_3d_faces(polylines, z_height=z_top, thickness=thickness)
+            all_faces.extend(faces)
+            all_colors.extend(["#8B6914"] * len(faces))
 
     # --- Render ---
     fig = plt.figure(figsize=(14, 10))

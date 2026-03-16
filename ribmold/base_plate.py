@@ -123,3 +123,138 @@ def _make_radial_slot(
     outer_stop = inner_radius + slot_depth
 
     return shapely_box(inner_radius, -half_t, outer_stop, half_t)
+
+
+# ---------------------------------------------------------------------------
+# Hinge split helpers
+# ---------------------------------------------------------------------------
+
+def _make_half_plane(split_angle_deg: float, outer_radius: float, side: str) -> Polygon:
+    """Create a half-plane box for clipping, rotated to split_angle_deg.
+
+    side='A' returns the half on the left of the split line (angular range
+    split_angle .. split_angle+180), side='B' returns the other half.
+    """
+    # Start with a large box covering one half of the XY plane.
+    # Box in +Y half: x in [-R, R], y in [0, R]
+    R = outer_radius * 1.5
+    half = shapely_box(-R, 0, R, R)
+    # For side B, use the -Y half
+    if side == "B":
+        half = shapely_box(-R, -R, R, 0)
+    return rotate(half, split_angle_deg, origin=(0, 0))
+
+
+def split_plate_halves(
+    plate: Polygon,
+    split_angle_deg: float,
+    outer_radius: float,
+) -> tuple[Polygon, Polygon]:
+    """Split a plate/ring along a diameter into two halves."""
+    half_a = plate.intersection(_make_half_plane(split_angle_deg, outer_radius, "A"))
+    half_b = plate.intersection(_make_half_plane(split_angle_deg, outer_radius, "B"))
+    return half_a, half_b
+
+
+def _make_ear(
+    angle_deg: float,
+    radial_dist: float,
+    ear_width: float,
+    ear_depth: float,
+) -> Polygon:
+    """Create a rectangular ear centered at (radial_dist, angle_deg).
+
+    The rectangle is ear_width along the split-line (radial) direction and
+    ear_depth perpendicular to it.  It straddles the split line so that when
+    clipped to the plate outline and unioned with a half, it adds a tab
+    extending into the other half's territory.
+    """
+    hw, hd = ear_width / 2, ear_depth / 2
+    # Build axis-aligned at radial_dist along +X, then rotate into place
+    rect = shapely_box(radial_dist - hw, -hd, radial_dist + hw, hd)
+    return rotate(rect, angle_deg, origin=(0, 0))
+
+
+def make_plate_halves(
+    plate: Polygon,
+    split_angle_deg: float,
+    outer_radius: float,
+    hole_dia: float = 6.0,
+    hole_inset: float = 10.0,
+) -> tuple[Polygon, Polygon]:
+    """Split plate into two halves with overlapping ears for dowel hinge/latch.
+
+    Each half is a semicircle plus small ears that extend past the split line.
+    Both halves have ears at the same XY positions — in assembly they sit at
+    different Z heights so the ears stack.  A vertical dowel through each
+    overlapping ear pair acts as hinge (one side) or latch (other side).
+
+    Ears are clipped to the original plate outline so they don't protrude
+    beyond the disk/ring boundary.  Candidate positions that fall outside the
+    plate (e.g. inside a ring's central hole) are skipped.
+    """
+    import math
+
+    half_a, half_b = split_plate_halves(plate, split_angle_deg, outer_radius)
+
+    # Ear sizing — enough material around the dowel hole
+    ear_width = hole_dia * 2.5   # along split-line (radial) direction
+    ear_depth = hole_dia * 2.5   # perpendicular to split line
+    min_ear_area = ear_width * ear_depth * 0.25  # skip if clipped too small
+
+    # Single dowel per side, near the outer rim
+    r_candidates = [outer_radius - hole_inset]
+
+    for edge_angle in (split_angle_deg, split_angle_deg + 180.0):
+        for r in r_candidates:
+            ear = _make_ear(edge_angle, r, ear_width, ear_depth)
+            ear_clipped = ear.intersection(plate)
+            if ear_clipped.is_empty or ear_clipped.area < min_ear_area:
+                continue
+
+            # Add the ear to both halves (they'll overlap at different Z)
+            half_a = half_a.union(ear_clipped)
+            half_b = half_b.union(ear_clipped)
+
+            # Punch dowel hole at the ear center
+            rad = math.radians(edge_angle)
+            cx = r * math.cos(rad)
+            cy = r * math.sin(rad)
+            hole = _make_circle(hole_dia / 2, n_points=64)
+            hole = Polygon([(x + cx, y + cy) for x, y in hole.exterior.coords])
+            half_a = half_a.difference(hole)
+            half_b = half_b.difference(hole)
+
+    return half_a, half_b
+
+
+def make_base_shim(
+    plate: Polygon,
+    split_angle_deg: float,
+    outer_radius: float,
+    hole_dia: float = 6.0,
+    hole_inset: float = 10.0,
+) -> Polygon:
+    """Create a shim piece for the B-side base plate.
+
+    The shim is a plain half-B semicircle (with rib slots) minus the ear
+    footprints where half A's ears overlap.  No dowel holes — the ears
+    already provide clearance for the dowels.
+    """
+    _, shim = split_plate_halves(plate, split_angle_deg, outer_radius)
+
+    ear_width = hole_dia * 2.5
+    ear_depth = hole_dia * 2.5
+    min_ear_area = ear_width * ear_depth * 0.25
+
+    r_candidates = [outer_radius - hole_inset]
+
+    for edge_angle in (split_angle_deg, split_angle_deg + 180.0):
+        for r in r_candidates:
+            ear = _make_ear(edge_angle, r, ear_width, ear_depth)
+            ear_clipped = ear.intersection(plate)
+            if ear_clipped.is_empty or ear_clipped.area < min_ear_area:
+                continue
+            shim = shim.difference(ear_clipped)
+
+    return shim
