@@ -30,7 +30,7 @@ def parse_args(argv=None):
     parser.add_argument("--preview", type=str, nargs="?", const="show",
                         help="Show 3D assembled preview. Optionally pass a file path to save as PNG instead.")
     parser.add_argument("--export-3d", type=str, default=None,
-                        help="Export assembled mold as a 3D STL file (e.g. --export-3d mold.stl)")
+                        help="Export assembled 3D mold (.obj for named groups, .stl for single mesh)")
     parser.add_argument("--hinge", action="store_true",
                         help="Split base plate and top ring into two halves with hinge/latch holes")
     return parser.parse_args(argv)
@@ -202,10 +202,12 @@ def main(argv=None):
     # Base plate
     print("Generating base plate...")
     base_outer_radius = max_radial_extent + args.ring_width
+    base_slot_depth = max_radial_extent - tab_inner_radius
     base = make_base_plate(
         n_ribs=n_ribs,
         outer_radius=base_outer_radius,
         thickness=args.t,
+        slot_depth=base_slot_depth,
     )
 
     split_angle_deg = 360.0 / n_ribs / 2  # midway between rib 0 and rib 1

@@ -24,6 +24,7 @@ def make_base_plate(
     n_ribs: int,
     outer_radius: float,
     thickness: float,
+    slot_depth: float | None = None,
 ) -> Polygon:
     """Generate a circular base plate with radial slots for radius ribs.
 
@@ -35,6 +36,11 @@ def make_base_plate(
         Radius of the base plate circle (mm).
     thickness : float
         Plywood thickness = slot width (mm).
+    slot_depth : float, optional
+        Radial depth of each slot from the central hub (mm).  If None,
+        computed automatically as the radial span minus a rim fraction.
+        Pass ``rib_outer_extent - central_radius`` to align the slot
+        ends with the actual rib edges.
     """
     circle = _make_circle(outer_radius, n_points=256)
 
@@ -43,9 +49,10 @@ def make_base_plate(
 
     plate = circle  # solid disk, no central hole
 
-    # Slots are enclosed rectangles from central_radius outward, leaving solid outer rim
-    rim_width = (outer_radius - central_radius) * RIM_FRACTION
-    slot_depth = outer_radius - central_radius - rim_width
+    # Slots are enclosed rectangles from central_radius outward
+    if slot_depth is None:
+        rim_width = (outer_radius - central_radius) * RIM_FRACTION
+        slot_depth = outer_radius - central_radius - rim_width
 
     for i in range(n_ribs):
         theta_deg = i * 360.0 / n_ribs
